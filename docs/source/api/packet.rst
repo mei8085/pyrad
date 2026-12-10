@@ -18,6 +18,14 @@
   .. autoclass:: PacketError
     :members:
 
+  .. autoclass:: WireAttributeStream
+    :members:
+
+  .. autoclass:: WireAttribute
+    :members:
+
+  .. autofunction:: iter_wire_attributes
+
 
 Constants
 ---------

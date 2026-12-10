@@ -4,6 +4,17 @@ Changelog
 Unreleased
 ----------
 
+* Added a wire-order decoding view: ``Packet.iter_wire_attributes()`` and
+  the module-level ``pyrad.packet.iter_wire_attributes()`` return a lazy
+  iterator of ``WireAttribute`` items (``(code, raw_value)`` tuples with
+  ``.name``, ``.length``, ``.offset`` and ``.decode()``) that yields every
+  attribute occurrence in received order, so repeated attributes
+  interleaved with other attributes are no longer regrouped. The
+  name-based ``Packet`` mapping keeps grouping values as before.
+  Transport padding beyond the packet Length is ignored, each attribute
+  is bounded by its own Length, and a corrupt attribute raises
+  ``PacketError`` when that item is consumed after the preceding items
+  have been yielded.
 * pyrad no longer depends on netaddr; it was only used by the tests and
   is now in the ``test`` dependency group. ipv6prefix values given as
   ``netaddr.IPNetwork`` are still accepted. Code that imports netaddr

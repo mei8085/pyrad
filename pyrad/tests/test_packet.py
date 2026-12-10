@@ -543,6 +543,285 @@ class PacketTests(unittest.TestCase):
         self.assertRaises(TypeError, self.packet.AddAttribute, 1, '1')
 
 
+class WireAttributeStreamTests(unittest.TestCase):
+    """The wire-order consumption view yields every attribute occurrence
+    in received order without regrouping repeated attributes."""
+
+    def setUp(self):
+        self.dict = Dictionary(os.path.join(home, 'data', 'full'))
+
+    @staticmethod
+    def _avp(code, value):
+        return struct.pack('!BB', code, 2 + len(value)) + value
+
+    def _packet(self, attributes, length=None, code=packet.AccessRequest,
+                pid=2, authenticator=b'1234567890123456', trailing=b''):
+        if length is None:
+            length = 20 + len(attributes)
+        return (struct.pack('!BBH16s', code, pid, length, authenticator)
+                + attributes + trailing)
+
+    def _interleaved_attributes(self):
+        # Test-String(1), Test-Integer(3), Test-String(1),
+        # Test-Octets(2), Test-String(1): the repeated attribute is
+        # interleaved with other attributes on the wire.
+        return (self._avp(1, b'a')
+                + self._avp(3, struct.pack('!I', 1))
+                + self._avp(1, b'b')
+                + self._avp(2, b'\xde\xad\xbe\xef')
+                + self._avp(1, b'c'))
+
+    def testStreamPreservesInterleavedWireOrder(self):
+        raw = self._packet(self._interleaved_attributes())
+        items = list(packet.iter_wire_attributes(raw, dictionary=self.dict))
+
+        self.assertEqual(
+            [tuple(item) for item in items],
+            [(1, b'a'),
+             (3, b'\x00\x00\x00\x01'),
+             (1, b'b'),
+             (2, b'\xde\xad\xbe\xef'),
+             (1, b'c')])
+        self.assertEqual([item.code for item in items], [1, 3, 1, 2, 1])
+        self.assertEqual([item.name for item in items],
+                         ['Test-String', 'Test-Integer', 'Test-String',
+                          'Test-Octets', 'Test-String'])
+        # decode() applies the dictionary like Packet[name]: the integer
+        # value 1 has the named value 'One'
+        self.assertEqual([item.decode() for item in items],
+                         ['a', 'One', 'b', b'\xde\xad\xbe\xef', 'c'])
+
+    def testStreamItemMetadataAndMappingAccess(self):
+        raw = self._packet(self._interleaved_attributes())
+        items = list(packet.iter_wire_attributes(raw, dictionary=self.dict))
+
+        first = items[0]
+        self.assertIsInstance(first, packet.WireAttribute)
+        self.assertEqual((first.code, first.value), (1, b'a'))
+        self.assertEqual(first.length, 3)
+        self.assertEqual(first.offset, 20)
+        self.assertEqual(first['code'], 1)
+        self.assertEqual(first['value'], b'a')
+        self.assertEqual(first['name'], 'Test-String')
+        self.assertEqual(len(first), 2)
+        code, value = first
+        self.assertEqual((code, value), (1, b'a'))
+
+        second = items[1]
+        self.assertEqual(second.length, 6)
+        self.assertEqual(second.offset, 23)
+        self.assertEqual(items[2].offset, 29)
+
+    def testStreamAcceptsBytearray(self):
+        raw = bytearray(self._packet(self._avp(1, b'x')))
+        items = list(packet.iter_wire_attributes(raw, dictionary=self.dict))
+        self.assertEqual([tuple(i) for i in items], [(1, b'x')])
+
+    def testPacketStreamAndIterAttributesAlias(self):
+        raw = self._packet(self._interleaved_attributes())
+        pkt = packet.Packet(packet=raw, dict=self.dict)
+
+        expected = [(1, b'a'), (3, b'\x00\x00\x00\x01'), (1, b'b'),
+                    (2, b'\xde\xad\xbe\xef'), (1, b'c')]
+        self.assertEqual([tuple(i) for i in pkt.iter_wire_attributes()],
+                         expected)
+        self.assertEqual([tuple(i) for i in pkt.iter_attributes()], expected)
+        self.assertEqual([tuple(i) for i in pkt.wire_attributes()], expected)
+        self.assertEqual(
+            [tuple(i) for i in packet.wire_attributes(raw, dictionary=self.dict)],
+            expected)
+        # the stream is a single-pass iterator
+        stream = pkt.iter_wire_attributes()
+        self.assertIs(iter(stream), stream)
+        self.assertEqual(tuple(next(stream)), expected[0])
+
+    def testGroupedNameAccessStillGroupsRepeats(self):
+        raw = self._packet(self._interleaved_attributes())
+        pkt = packet.Packet(packet=raw, dict=self.dict)
+
+        # the original name/code based view keeps grouping all occurrences
+        self.assertEqual(pkt['Test-String'], ['a', 'b', 'c'])
+        self.assertEqual(pkt[1], [b'a', b'b', b'c'])
+        self.assertEqual(pkt['Test-Integer'], ['One'])
+        self.assertEqual(pkt[3], [struct.pack('!I', 1)])
+        self.assertEqual(pkt['Test-Octets'], [b'\xde\xad\xbe\xef'])
+        self.assertEqual(pkt.keys(),
+                         ['Test-String', 'Test-Integer', 'Test-Octets'])
+
+        # the wire view can be used to regroup by code when wanted
+        grouped = {}
+        for item in packet.iter_wire_attributes(raw, dictionary=self.dict):
+            grouped.setdefault(item.code, []).append(item.value)
+        self.assertEqual(grouped, {
+            1: [b'a', b'b', b'c'],
+            2: [b'\xde\xad\xbe\xef'],
+            3: [b'\x00\x00\x00\x01'],
+        })
+
+    def testStreamIgnoresPaddingBeyondPacketLength(self):
+        attributes = self._interleaved_attributes()
+        raw = self._packet(attributes, trailing=b'\x00\x00\x01\x07other')
+        stream = packet.iter_wire_attributes(raw, dictionary=self.dict)
+        self.assertEqual(stream.length, 20 + len(attributes))
+        items = list(stream)
+        self.assertEqual([item.code for item in items], [1, 3, 1, 2, 1])
+
+        # decoding the padded packet with the regular Packet path trims too
+        pkt = packet.Packet(packet=raw, dict=self.dict)
+        self.assertEqual(pkt.raw_packet, self._packet(attributes))
+        self.assertEqual(pkt[1], [b'a', b'b', b'c'])
+
+    def testStreamWithoutAttributes(self):
+        raw = self._packet(b'')
+        self.assertEqual(list(packet.iter_wire_attributes(raw)), [])
+        stream = packet.iter_wire_attributes(raw)
+        self.assertEqual((stream.code, stream.id, stream.length),
+                         (packet.AccessRequest, 2, 20))
+        self.assertEqual(stream.authenticator, b'1234567890123456')
+
+    def testStreamYieldsEarlierItemsBeforeCorruptAttribute(self):
+        good = self._avp(1, b'ok')
+        # declares 16 octets but only five bytes (header + three value
+        # octets) are present: the AVP crosses the packet attributes end
+        corrupt = b'\x03\x10\x00\x01\x02'
+        raw = self._packet(good + corrupt)
+
+        stream = packet.iter_wire_attributes(raw, dictionary=self.dict)
+        self.assertEqual(next(stream), (1, b'ok'))
+        with self.assertRaisesRegex(packet.PacketError,
+                                    'crosses the end of the packet'):
+            next(stream)
+
+        # a fresh consumption reports the same error at the same item
+        with self.assertRaises(packet.PacketError):
+            list(packet.iter_wire_attributes(raw))
+
+    def testStreamReportsTruncatedAttributeHeaderWhenConsumed(self):
+        raw = self._packet(self._avp(1, b'ok') + b'\x04')
+        stream = packet.iter_wire_attributes(raw)
+        self.assertEqual(tuple(next(stream)), (1, b'ok'))
+        with self.assertRaisesRegex(packet.PacketError,
+                                    'Attribute header is corrupt'):
+            next(stream)
+
+    def testStreamRejectsAttributeLengthBelowTwo(self):
+        raw = self._packet(b'\x01\x01')
+        with self.assertRaisesRegex(packet.PacketError,
+                                    'Attribute length is too small'):
+            list(packet.iter_wire_attributes(raw))
+
+    def testStreamRejectsInvalidPacketHeader(self):
+        self.assertRaises(packet.PacketError,
+                          packet.iter_wire_attributes, b'')
+        self.assertRaises(packet.PacketError,
+                          packet.iter_wire_attributes,
+                          b'\x00\x00\x00\x001234567890123456')
+        # Length field says 27 but the datagram is only 26 octets
+        self.assertRaises(packet.PacketError, packet.iter_wire_attributes,
+                          b'\x01\x02\x00\x1b1234567890123456\x01\x07valu')
+        # Length above the supported maximum
+        self.assertRaises(packet.PacketError, packet.iter_wire_attributes,
+                          b'\x00\x00\x24\x00' + (0x2400 - 4) * b'X')
+
+    def testStreamItemAccessorsReprAndMissingStringKey(self):
+        raw = self._packet(self._avp(1, b'a'))
+        stream = packet.iter_wire_attributes(raw, dictionary=self.dict)
+        item = next(stream)
+        self.assertEqual(item.key, 1)
+        self.assertIn('WireAttribute', repr(item))
+        self.assertIn('Test-String', repr(item))
+        self.assertIn('WireAttributeStream', repr(
+            packet.iter_wire_attributes(raw)))
+        self.assertRaises(KeyError, lambda: item['no-such-attribute'])
+
+        # an item built without a resolved name falls back to the index
+        direct = packet.WireAttribute(1, b'a', 3, 20,
+                                      dictionary=self.dict)
+        self.assertEqual(direct.name, None)
+        self.assertEqual(direct.decode(), 'a')
+
+        # a Packet without a dictionary decodes occurrences to raw bytes
+        pkt = packet.Packet(packet=raw)
+        raw_item = next(pkt.iter_wire_attributes())
+        self.assertIsNone(pkt.dict)
+        self.assertEqual(raw_item.decode(), b'a')
+
+    def testStreamRejectsNonBytesPacket(self):
+        self.assertRaises(TypeError, packet.iter_wire_attributes, 'not bytes')
+        self.assertRaises(TypeError, packet.iter_wire_attributes, 1234)
+
+    def testStreamUndefinedAttributeIsRawAndUnnamed(self):
+        raw = self._packet(self._avp(200, b'\x01\x02'))
+        item = list(packet.iter_wire_attributes(raw, dictionary=self.dict))[0]
+        self.assertEqual(item.code, 200)
+        self.assertIsNone(item.name)
+        self.assertEqual(item.value, b'\x01\x02')
+        self.assertEqual(item.decode(), b'\x01\x02')
+        self.assertEqual(item['name'], None)
+
+    def testStreamKeepsVendorSpecificAttributeAsOneWireItem(self):
+        # Vendor-Specific(26) carrying vendor 16 (Simplon) and one
+        # Simplon-String(2) sub-attribute
+        vendor_value = struct.pack('!L', 16) + self._avp(2, b'hello')
+        raw = self._packet(self._avp(26, vendor_value))
+
+        items = list(packet.iter_wire_attributes(raw, dictionary=self.dict))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].code, 26)
+        self.assertEqual(items[0].value, vendor_value)
+
+        # the grouped Packet view still expands the VSA by (vendor, code)
+        pkt = packet.Packet(packet=raw, dict=self.dict)
+        self.assertEqual(pkt[(16, 2)], [b'hello'])
+
+    def testPacketStreamWithoutRawPacketRaises(self):
+        pkt = packet.Packet(dict=self.dict)
+        self.assertIsNone(pkt.raw_packet)
+        self.assertRaises(packet.PacketError, pkt.iter_wire_attributes)
+
+    def testStreamDecodesTaggedAndSaltEncryptedValuesInOrder(self):
+        dictionary = Dictionary(StringIO(
+            'ATTRIBUTE Tunnel-Type 64 integer has_tag\n'
+            'ATTRIBUTE Tunnel-Password 69 string has_tag,encrypt=2\n'
+            'ATTRIBUTE Tunnel-Private-Group-Id 81 string has_tag\n'
+            'VALUE Tunnel-Type VLAN 13\n'))
+        context = packet.Packet(secret=b'secret', dict=dictionary,
+                                authenticator=b'0123456789ABCDEF')
+        password1 = context.SaltCrypt('first-tunnel-password')
+        password2 = context.SaltCrypt('second')
+        attributes = b''.join([
+            self._avp(64, b'\x01\x00\x00\x0d'),       # Tunnel-Type tag 1
+            self._avp(81, b'\x02vlan'),                # Group-Id tag 2
+            self._avp(69, b'\x01' + password1),        # Tunnel-Password tag 1
+            self._avp(64, b'\x02\x00\x00\x0d'),       # Tunnel-Type tag 2, repeated
+            self._avp(69, b'\x02' + password2),       # Tunnel-Password tag 2
+        ])
+        raw = self._packet(attributes, code=packet.AccessAccept,
+                           authenticator=b'0123456789ABCDEF')
+
+        decoded = packet.Packet(packet=raw, secret=b'secret',
+                                dict=dictionary)
+        items = list(decoded.iter_wire_attributes())
+        self.assertEqual(
+            [item.name for item in items],
+            ['Tunnel-Type', 'Tunnel-Private-Group-Id', 'Tunnel-Password',
+             'Tunnel-Type', 'Tunnel-Password'])
+        self.assertEqual(
+            [item.decode() for item in items],
+            ['VLAN', 'vlan', 'first-tunnel-password', 'VLAN', 'second'])
+
+        # the grouped view still sees both occurrences of each attribute
+        self.assertEqual(decoded['Tunnel-Type'], ['VLAN', 'VLAN'])
+        self.assertEqual(decoded['Tunnel-Password'],
+                         ['first-tunnel-password', 'second'])
+
+        # a dictionary-only stream decodes tags/types but cannot decrypt
+        plain_items = list(packet.iter_wire_attributes(raw, dictionary=dictionary))
+        self.assertEqual(plain_items[0].decode(), 'VLAN')
+        self.assertEqual(plain_items[1].decode(), 'vlan')
+        with self.assertRaises(packet.PacketError):
+            plain_items[2].decode()
+
 
 class DecodeTimeout(BaseException):
     """Raised by the alarm handler; a BaseException so that broad

@@ -43,6 +43,306 @@ class PacketError(Exception):
     an invalid length."""
 
 
+def _parse_wire_header(packet):
+    """Validate the 20-octet RADIUS header and trim transport padding.
+
+    Octets beyond the packet Length field are padding (RFC 2865 section 3)
+    and are dropped.
+
+    :return: ``(code, id, length, authenticator, trimmed_packet)``
+    :raise PacketError: the header is shorter than 20 octets or the Length
+                        field is invalid
+    """
+    try:
+        (code, packet_id, length, authenticator) = \
+            struct.unpack('!BBH16s', packet[0:20])
+    except struct.error:
+        raise PacketError('Packet header is corrupt')
+    if length < 20 or len(packet) < length:
+        raise PacketError('Packet has invalid length')
+    if length > 8192:
+        raise PacketError('Packet length is too long (%d)' % length)
+    return code, packet_id, length, authenticator, packet[:length]
+
+
+def _iter_wire_avps(attributes):
+    """Walk the attribute region of a packet in wire order.
+
+    Yields ``(code, value, offset, length)`` for every Attribute-Value
+    Pair. Each attribute is consumed strictly according to its own Length
+    field: ``value`` is exactly ``length - 2`` octets inside that AVP,
+    and a Length that reaches past the end of the attribute region raises
+    :class:`PacketError` when the offending item is reached.
+
+    :param attributes: the packet bytes after the 20-octet header
+    :type attributes: bytes
+    """
+    pos = 0
+    offset = 20
+    total = len(attributes)
+    while pos < total:
+        if total - pos < 2:
+            raise PacketError('Attribute header is corrupt')
+        (code, attr_length) = struct.unpack('!BB',
+                                            attributes[pos:pos + 2])
+        if attr_length < 2:
+            raise PacketError('Attribute length is too small (%d)'
+                              % attr_length)
+        if attr_length > total - pos:
+            raise PacketError(
+                'Attribute %d length (%d) crosses the end of the packet '
+                'attributes (%d octets remaining)'
+                % (code, attr_length, total - pos))
+        value = attributes[pos + 2:pos + attr_length]
+        yield code, value, offset, attr_length
+        pos += attr_length
+        offset += attr_length
+
+
+def _split_attribute_tag(attr, value):
+    """Split a raw value of a tagged attribute (RFC 2868 section 3) into
+    its tag and the tagged value.
+
+    The tag replaces the first octet of integers and always precedes the
+    salt of encrypted values, unless the value was sent without it (salt
+    and a multiple of 16 octets, as pyrad 2.5.4 and older did). For other
+    types it is optional and present if the first octet is at most 0x1F.
+    """
+    if not attr.has_tag or not value:
+        return (0, value)
+    if attr.type == 'integer':
+        return (value[0], b'\x00' + value[1:])
+    if attr.encrypt == 2:
+        if len(value) % 16 == 2:
+            return (0, value)
+        return (value[0], value[1:])
+    if value[0] <= 0x1F:
+        return (value[0], value[1:])
+    return (0, value)
+
+
+class WireAttribute(tuple):
+    """One attribute occurrence in the exact order it appears on the wire.
+
+    A ``WireAttribute`` is a ``(code, value)`` tuple: ``code`` is the
+    attribute code from the AVP header (``26`` for a Vendor-Specific
+    attribute) and ``value`` is its raw value octets, exactly the
+    ``Length - 2`` octets covered by the attribute's Length field.
+    Every occurrence is a separate item, so repeated attributes and
+    attributes of different types interleaved with them are never grouped
+    together.
+
+    In addition to tuple indexing and unpacking the item exposes
+    :attr:`code`, :attr:`value`, :attr:`length`, :attr:`offset`,
+    :attr:`name` and :meth:`decode`; ``item['code']`` and
+    ``item['name']`` also work.
+
+    :ivar code: AVP attribute code (1-255)
+    :type code: int
+    :ivar value: raw AVP value octets
+    :type value: bytes
+    :ivar length: total AVP length including the 2-octet header
+    :type length: int
+    :ivar offset: offset of the AVP header in the Length-trimmed packet
+    :type offset: int
+    :ivar name: dictionary name of the attribute, or ``None`` if the
+                dictionary does not define its code
+    :type name: str or None
+    """
+
+    def __new__(cls, code, value, avp_length, offset, name=None,
+                dictionary=None, context=None):
+        item = tuple.__new__(cls, (code, bytes(value)))
+        item._avp_length = avp_length
+        item._offset = offset
+        item._name = name
+        item._dictionary = dictionary
+        item._context = context
+        return item
+
+    @property
+    def code(self):
+        """The AVP attribute code."""
+        return self[0]
+
+    @property
+    def value(self):
+        """The raw value octets of this occurrence."""
+        return self[1]
+
+    @property
+    def length(self):
+        """The total AVP length in octets, including its header."""
+        return self._avp_length
+
+    @property
+    def offset(self):
+        """The offset of this AVP header in the trimmed packet."""
+        return self._offset
+
+    @property
+    def name(self):
+        """The dictionary name of the attribute, or ``None``."""
+        return self._name
+
+    @property
+    def key(self):
+        """The packet key of the outer AVP: its code (``26`` for a
+        Vendor-Specific attribute)."""
+        return self[0]
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            try:
+                return getattr(self, key)
+            except AttributeError:
+                raise KeyError(key)
+        return tuple.__getitem__(self, key)
+
+    def decode(self, context=None):
+        """Decode this occurrence's raw value to its Python value.
+
+        When the stream was created from a :class:`Packet` (as
+        :meth:`Packet.iter_wire_attributes` does) its dictionary and
+        decoding context are used, so tagged values, named values and
+        salt-encrypted attributes are decoded exactly as
+        ``packet['Name']`` decodes the individual occurrences. With only
+        a dictionary the data type and tag are handled, but
+        salt-encrypted (``encrypt=2``) attributes need a ``Packet``
+        context with the secret and authenticator. Without a dictionary
+        the raw :class:`bytes` value is returned.
+
+        :param context: optional :class:`Packet` providing the dictionary
+                         and decryption context
+        :return: decoded value (``str``, ``int``, ``bytes``, ...)
+        :raise PacketError: the value cannot be decoded for its data type
+        """
+        ctx = context if context is not None else self._context
+        dictionary = self._dictionary
+        if dictionary is None:
+            dictionary = getattr(ctx, 'dict', None)
+        attr = None
+        if dictionary is not None:
+            name = self._name
+            if name is not None:
+                attr = dictionary.attributes.get(name)
+            if attr is None and dictionary.attrindex.HasBackward(self[0]):
+                name = dictionary.attrindex.GetBackward(self[0])
+                attr = dictionary.attributes.get(name)
+        if attr is None:
+            return self[1]
+        if ctx is not None and hasattr(ctx, '_DecodeValue'):
+            (_tag, raw_value) = ctx._SplitTag(attr, self[1])
+            return ctx._DecodeValue(attr, raw_value)
+        if attr.encrypt == 2:
+            raise PacketError(
+                'Attribute %s is salt-encrypted and needs a Packet context '
+                'with the secret to decode' % attr.name)
+        _tag, raw_value = _split_attribute_tag(attr, self[1])
+        if attr.values.HasBackward(raw_value):
+            return attr.values.GetBackward(raw_value)
+        return tools.DecodeAttr(attr.type, raw_value)
+
+    def __repr__(self):
+        return ('WireAttribute(code=%r, name=%r, value=%r)'
+                % (self.code, self.name, self.value))
+
+
+class WireAttributeStream:
+    """A lazy, wire-order view of the attributes of one raw RADIUS packet.
+
+    The stream is an iterator: each :class:`WireAttribute` is parsed from
+    the next AVP only when it is consumed (by ``next`` or a ``for`` loop).
+    Attributes preceding a corrupt item have already been yielded when
+    :class:`PacketError` is raised at the corrupt item; the whole packet
+    does not have to be decoded first. Octets beyond the packet Length
+    field are ignored as transport padding.
+
+    Create one with :func:`iter_wire_attributes` or
+    :meth:`Packet.iter_wire_attributes` instead of constructing it
+    directly. The stream is single-pass; call those functions again for a
+    fresh iteration.
+
+    :ivar code: packet type code from the header
+    :type code: int
+    :ivar id: packet identifier from the header
+    :type id: int
+    :ivar length: packet Length field
+    :type length: int
+    :ivar authenticator: the 16-octet packet authenticator
+    :type authenticator: bytes
+    """
+
+    def __init__(self, packet, dictionary=None, context=None):
+        if not isinstance(packet, (bytes, bytearray)):
+            raise TypeError('packet must be bytes, not %s'
+                            % type(packet).__name__)
+        (self.code, self.id, self.length, self.authenticator,
+         trimmed) = _parse_wire_header(bytes(packet))
+        self._attributes = trimmed[20:]
+        self.dict = dictionary if dictionary is not None \
+            else getattr(context, 'dict', None)
+        self._context = context
+        self._iterator = None
+
+    def _items(self):
+        for (code, value, offset, avp_length) in \
+                _iter_wire_avps(self._attributes):
+            name = None
+            if self.dict is not None and \
+                    self.dict.attrindex.HasBackward(code):
+                name = self.dict.attrindex.GetBackward(code)
+            yield WireAttribute(code, value, avp_length, offset,
+                                name=name, dictionary=self.dict,
+                                context=self._context)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._iterator is None:
+            self._iterator = self._items()
+        return next(self._iterator)
+
+    def __repr__(self):
+        return ('<WireAttributeStream code=%d id=%d length=%d>'
+                % (self.code, self.id, self.length))
+
+
+def iter_wire_attributes(packet, dictionary=None, context=None):
+    """Return a lazy :class:`WireAttributeStream` over ``packet``.
+
+    The stream yields one :class:`WireAttribute` per attribute occurrence
+    in the order in which the attributes appear on the wire. Repeated
+    attributes interleaved with other attributes stay separate and in
+    order; this does not regroup values by attribute name as
+    :class:`Packet` does. Name-based access on a decoded
+    :class:`Packet` keeps working unchanged.
+
+    :param packet: raw packet as received from the network; bytes past
+                   its Length field are treated as padding and ignored
+    :type packet: bytes
+    :param dictionary: optional RADIUS dictionary used to resolve
+                       :attr:`WireAttribute.name` and decode values with
+                       :meth:`WireAttribute.decode`
+    :type dictionary: pyrad.dictionary.Dictionary
+    :param context: optional :class:`Packet` whose dictionary and
+                    decryption context (secret, authenticator) are used
+                    for value decoding
+    :return: a lazy iterator of :class:`WireAttribute`
+    :rtype: WireAttributeStream
+    :raise PacketError: the packet header is invalid; a corrupt attribute
+                        raises when that item is consumed
+    :raise TypeError: ``packet`` is not bytes
+    """
+    return WireAttributeStream(packet, dictionary=dictionary,
+                               context=context)
+
+
+# Alternative descriptive name for the wire-order consumption view.
+wire_attributes = iter_wire_attributes
+
+
 class Packet(OrderedDict):
     """A RADIUS packet, with a dictionary interface to its attributes.
 
@@ -396,17 +696,7 @@ class Packet(OrderedDict):
         and older did). For other types it is optional and present if the
         first octet is at most 0x1F.
         """
-        if not attr.has_tag or not value:
-            return (0, value)
-        if attr.type == 'integer':
-            return (value[0], b'\x00' + value[1:])
-        if attr.encrypt == 2:
-            if len(value) % 16 == 2:
-                return (0, value)
-            return (value[0], value[1:])
-        if value[0] <= 0x1F:
-            return (value[0], value[1:])
-        return (0, value)
+        return _split_attribute_tag(attr, value)
 
     def _EncodeKey(self, key):
         if not isinstance(key, str):
@@ -812,11 +1102,42 @@ class Packet(OrderedDict):
         attr = self.dict.attributes.get(self._DecodeKey(code))
         return (attr is not None and attr.type == 'tlv')
 
+    def iter_wire_attributes(self):
+        """Return a lazy :class:`WireAttributeStream` over this packet's
+        raw wire data.
+
+        The stream yields one :class:`WireAttribute` per attribute
+        occurrence in received wire order, so repeated attributes
+        interleaved with other attributes are not regrouped. The packet's
+        dictionary is used for attribute names and its secret and
+        authenticator context for :meth:`WireAttribute.decode`. The
+        grouped name-based access (``pkt['Name']``) keeps working as
+        usual.
+
+        :return: a lazy iterator of :class:`WireAttribute`
+        :rtype: WireAttributeStream
+        :raise PacketError: this packet was not decoded from raw bytes
+        """
+        if self.raw_packet is None:
+            raise PacketError(
+                'Packet has no raw wire data; decode it with packet=<bytes> '
+                'or encode it with RequestPacket()/ReplyPacket() first')
+        return WireAttributeStream(self.raw_packet, dictionary=self.dict,
+                                   context=self)
+
+    # descriptive aliases for the wire-order consumption view
+    iter_attributes = iter_wire_attributes
+    wire_attributes = iter_wire_attributes
+
     def DecodePacket(self, packet):
         """Decode a packet as received from the network.
 
         The code, id, authenticator and attributes of this packet are
-        replaced by the decoded ones.
+        replaced by the decoded ones. Attributes are grouped by their key
+        (attribute code or ``(vendor, code)`` tuple), with repeated values
+        appended to the same list; use :meth:`iter_wire_attributes` for a
+        view that keeps the original interleaved wire order and reports a
+        malformed attribute when that item is consumed.
 
         :param packet: raw packet
         :type packet:  bytes

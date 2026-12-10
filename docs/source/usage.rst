@@ -94,6 +94,48 @@ order of attributes when it encodes and decodes a packet.
 * ``Packet.items()`` and ``values()`` are the underlying raw codes and
   values. Use ``keys()`` and ``pkt[name]`` for the decoded values.
 
+Attribute wire order
+--------------------
+
+The dictionary view above groups all occurrences of an attribute under
+one key, appending repeated values to the same list. That is convenient
+for reading a value by name, but it cannot show that two copies of an
+attribute were separated on the wire by other attributes, which a proxy
+that forwards attributes in received order may need.
+
+:meth:`~pyrad.packet.Packet.iter_wire_attributes` returns a lazy
+:class:`~pyrad.packet.WireAttributeStream` which yields one
+:class:`~pyrad.packet.WireAttribute` per Attribute-Value Pair in the
+exact wire order, including every repeated occurrence and its
+interleaving:
+
+.. code-block:: python
+
+    for attr in pkt.iter_wire_attributes():
+        # attr is a (code, raw_value) tuple, with .code, .value,
+        # .length, .offset and .name available
+        print(attr.offset, attr.name or attr.code, attr.value)
+        value = attr.decode()   # Python value via the packet dictionary
+
+The same view is available directly from raw bytes with
+:func:`~pyrad.packet.iter_wire_attributes`, which accepts an optional
+dictionary:
+
+.. code-block:: python
+
+    from pyrad.packet import iter_wire_attributes
+
+    for attr in iter_wire_attributes(data, dictionary=Dictionary(...)):
+        forward(attr.code, attr.value)
+
+Octets after the packet Length field are treated as transport padding
+and ignored. Each attribute is bounded by its own Length field; a
+malformed attribute raises :class:`~pyrad.packet.PacketError` when that
+item is consumed, after the preceding items have already been yielded,
+so the earlier attributes do not require decoding the whole packet
+first. The name-based access on the same :class:`~pyrad.packet.Packet`
+keeps working and still groups repeated values.
+
 Tagged attributes
 -----------------
 
