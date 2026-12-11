@@ -11,6 +11,16 @@ Unreleased
 * The sdist and the wheel include the test dictionaries of
   ``pyrad/tests/data``, so the bundled tests run from an installed package
   or an unpacked sdist.
+* Reusing a ``Packet`` object with
+  :meth:`pyrad.packet.Packet.DecodePacket` to decode a new packet is now
+  atomic: if the new packet is malformed and decoding raises
+  :class:`~pyrad.packet.PacketError`, the object keeps the code,
+  identifier, authenticator, raw bytes, attributes (including nested TLV
+  and vendor attributes) and Message-Authenticator flag of the previous
+  complete packet instead of presenting a mix of both packets. A
+  successful decode replaces all of that state, so a Message-Authenticator
+  flag or attribute left by the previous packet no longer survives a new
+  packet that does not contain one.
 
 2.6.0 - Oct 18, 2026
 --------------------

@@ -608,6 +608,190 @@ class MalformedAttributeDecodeTests(unittest.TestCase):
         self.assertEqual(self.packet[3], [b'\x00\x01'])
         self.assertRaises(ValueError, self.packet.__getitem__, 'Test-Integer')
 
+
+class DecodePacketReuseTests(unittest.TestCase):
+    """A Packet object reused to decode another received packet must keep
+    the previous packet intact when the new one fails to decode, and must
+    present only the new packet after a successful decode."""
+
+    AUTH = b'1234567890123456'
+
+    def setUp(self):
+        self.dict = Dictionary(os.path.join(home, 'data', 'full'))
+        self.packet = packet.Packet(secret=b'secret', dict=self.dict)
+
+    @staticmethod
+    def _avp(code, value):
+        return struct.pack('!BB', code, len(value) + 2) + value
+
+    @classmethod
+    def _raw(cls, pid, attributes, code=packet.AccessRequest, auth=AUTH):
+        return struct.pack('!BBH16s', code, pid, 20 + len(attributes), auth) + attributes
+
+    def _oldPacket(self):
+        # a complete valid previous packet: an ordinary attribute, a
+        # dictionary TLV, a vendor TLV and a Message-Authenticator
+        test_tlv = self._avp(4,
+                             self._avp(1, b'old-tlv-string') +
+                             self._avp(2, struct.pack('!I', 7)))
+        vendor_tlv = self._avp(
+            26, struct.pack('!L', 16) + self._avp(3, self._avp(1, b'old-vendor-tlv')))
+        return self._raw(
+            7,
+            self._avp(1, b'old-user') +
+            self._avp(3, struct.pack('!I', 1)) +
+            test_tlv + vendor_tlv +
+            self._avp(80, b'\x11' * 16))
+
+    def _state(self):
+        storage = OrderedDict()
+        for key in OrderedDict.keys(self.packet):
+            storage[key] = OrderedDict.__getitem__(self.packet, key)
+        return (self.packet.code, self.packet.id, self.packet.authenticator,
+                self.packet.raw_packet, self.packet.message_authenticator,
+                storage)
+
+    def _assertStillOldPacket(self, old_raw, saved_state):
+        self.assertEqual(self._state(), saved_state)
+        # the raw bytes and every decoded view stay the old packet
+        self.assertEqual(self.packet.raw_packet, old_raw)
+        self.assertEqual(self.packet.code, packet.AccessRequest)
+        self.assertEqual(self.packet.id, 7)
+        self.assertEqual(self.packet.authenticator, self.AUTH)
+        self.assertTrue(self.packet.message_authenticator)
+        self.assertEqual(self.packet[1], [b'old-user'])
+        self.assertEqual(self.packet['Test-String'], ['old-user'])
+        self.assertEqual(self.packet[3], [struct.pack('!I', 1)])
+        self.assertEqual(self.packet['Test-Integer'], ['One'])
+        self.assertEqual(self.packet['Test-Tlv'],
+                         {'Test-Tlv-Str': ['old-tlv-string'],
+                          'Test-Tlv-Int': [7]})
+        self.assertEqual(self.packet['Simplon-Tlv'],
+                         {'Simplon-Tlv-Str': ['old-vendor-tlv']})
+        self.assertEqual(self.packet[80], [b'\x11' * 16])
+        # encoding the object reproduces the old attribute bytes
+        self.assertEqual(
+            self.packet._PktEncodeAttributes(),
+            old_raw[20:])
+
+    def testFailedDecodeKeepsPreviousPacket(self):
+        old_raw = self._oldPacket()
+        self.packet.DecodePacket(old_raw)
+        saved_state = self._state()
+        self.assertEqual(self.packet['Test-Tlv'],
+                         {'Test-Tlv-Str': ['old-tlv-string'],
+                          'Test-Tlv-Int': [7]})
+
+        malformed = [
+            (b'', 'header is corrupt'),
+            (struct.pack('!BBH16s', 1, 9, 19, self.AUTH), 'invalid length'),
+            (self._raw(9, b'\x00'), 'Attribute header is corrupt'),
+            (self._raw(9, self._avp(1, b'new-user') + b'\x00\x01'),
+             'too small'),
+            # a valid leading ordinary attribute would be partially
+            # replaced by the old in-place decoder before the TLV fails
+            (self._raw(9, self._avp(1, b'new-user') + b'\x04\x03\x01'),
+             'TLV sub-attribute length is invalid'),
+            (self._raw(9, self._avp(4, b'\x01\x09value')),
+             'TLV sub-attribute length is invalid'),
+            (self._raw(9,
+                       self._avp(1, b'new-user') +
+                       b'\x1a\x0c\x00\x00\x00\x10\x03\x06\x01\x00zz'),
+             'TLV sub-attribute length is invalid'),
+            # Message-Authenticator is seen before the structural failure
+            (self._raw(9,
+                       self._avp(80, b'\x22' * 16) +
+                       self._avp(1, b'new-user') +
+                       b'\x04\x03\x01'),
+             'TLV sub-attribute length is invalid'),
+        ]
+        for raw, message in malformed:
+            with self.subTest(raw=raw[:20]):
+                self.assertRaisesRegex(packet.PacketError, message,
+                                       self.packet.DecodePacket, raw)
+                self._assertStillOldPacket(old_raw, saved_state)
+
+    def testFailedDecodeDoesNotAdoptNewFlags(self):
+        old_raw = self._raw(7, self._avp(1, b'old-user'))
+        self.packet.DecodePacket(old_raw)
+        self.assertIsNone(self.packet.message_authenticator)
+
+        bad = self._raw(9,
+                         self._avp(80, b'\x22' * 16) +
+                         self._avp(1, b'new-user') +
+                         b'\x04\x03\x01')
+        self.assertRaises(packet.PacketError, self.packet.DecodePacket, bad)
+
+        self.assertIsNone(self.packet.message_authenticator)
+        self.assertNotIn(80, self.packet)
+        self.assertEqual(self.packet.id, 7)
+        self.assertEqual(self.packet.raw_packet, old_raw)
+        self.assertEqual(self.packet['Test-String'], ['old-user'])
+
+    def testSuccessfulDecodeReplacesPacket(self):
+        self.packet.DecodePacket(self._oldPacket())
+
+        new_test_tlv = self._avp(4, self._avp(1, b'new-tlv'))
+        new_vendor_tlv = self._avp(
+            26, struct.pack('!L', 16) + self._avp(3, self._avp(1, b'new-vendor')))
+        new_raw = self._raw(
+            11,
+            self._avp(1, b'new-user') +
+            new_test_tlv + new_vendor_tlv,
+            code=packet.AccessAccept, auth=b'ABCDEFGHIJKLMNOP')
+
+        self.packet.DecodePacket(new_raw)
+
+        self.assertEqual(self.packet.code, packet.AccessAccept)
+        self.assertEqual(self.packet.id, 11)
+        self.assertEqual(self.packet.authenticator, b'ABCDEFGHIJKLMNOP')
+        self.assertEqual(self.packet.raw_packet, new_raw)
+        # the old Message-Authenticator flag and attribute are gone
+        self.assertIsNone(self.packet.message_authenticator)
+        self.assertNotIn(80, self.packet)
+        self.assertEqual(self.packet.keys(),
+                         ['Test-String', 'Test-Tlv', 'Simplon-Tlv'])
+        self.assertEqual(self.packet[1], [b'new-user'])
+        self.assertEqual(self.packet['Test-String'], ['new-user'])
+        self.assertEqual(self.packet['Test-Tlv'],
+                         {'Test-Tlv-Str': ['new-tlv']})
+        self.assertEqual(self.packet['Simplon-Tlv'],
+                         {'Simplon-Tlv-Str': ['new-vendor']})
+        # raw bytes and the decoded view are the same new packet
+        self.assertEqual(self.packet._PktEncodeAttributes(), new_raw[20:])
+
+    def testSuccessfulDecodeWithMessageAuthenticatorReplacesFlag(self):
+        self.packet.DecodePacket(self._raw(7, self._avp(1, b'old-user')))
+        self.assertIsNone(self.packet.message_authenticator)
+
+        new_raw = self._raw(
+            11, self._avp(1, b'new-user') + self._avp(80, b'\x33' * 16))
+        self.packet.DecodePacket(new_raw)
+
+        self.assertTrue(self.packet.message_authenticator)
+        self.assertEqual(self.packet[80], [b'\x33' * 16])
+        self.assertEqual(self.packet.id, 11)
+        self.assertEqual(self.packet.raw_packet, new_raw)
+
+    def testReuseChainFailureKeepsLatestValidPacket(self):
+        first = self._raw(7, self._avp(1, b'first'))
+        second = self._raw(8, self._avp(1, b'second') +
+                           self._avp(4, self._avp(1, b'second-tlv')))
+        self.packet.DecodePacket(first)
+        self.packet.DecodePacket(second)
+        saved = self._state()
+
+        bad = self._raw(9, self._avp(1, b'third') + b'\x04\x03\x01')
+        self.assertRaises(packet.PacketError, self.packet.DecodePacket, bad)
+
+        self.assertEqual(self._state(), saved)
+        self.assertEqual(self.packet.id, 8)
+        self.assertEqual(self.packet.raw_packet, second)
+        self.assertEqual(self.packet['Test-String'], ['second'])
+        self.assertEqual(self.packet['Test-Tlv'],
+                         {'Test-Tlv-Str': ['second-tlv']})
+
+
 class AuthPacketConstructionTests(PacketConstructionTests):
     klass = packet.AuthPacket
 

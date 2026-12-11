@@ -815,14 +815,46 @@ class Packet(OrderedDict):
     def DecodePacket(self, packet):
         """Decode a packet as received from the network.
 
-        The code, id, authenticator and attributes of this packet are
-        replaced by the decoded ones.
+        The code, id, authenticator, attributes and the
+        :attr:`message_authenticator` flag of this packet are replaced by
+        the decoded ones. The replacement is atomic: the packet is first
+        decoded into a separate accumulator and the decoded state is copied
+        over this packet only after the whole packet, including nested TLV
+        and vendor attributes, has been parsed. If decoding fails, for
+        example because an attribute or TLV length is invalid, this packet
+        keeps the complete state of the packet it held before the call, so
+        an object reused to receive a new packet never presents a mix of
+        the old and the new packet.
 
         :param packet: raw packet
         :type packet:  bytes
         :raise PacketError: the packet cannot be decoded
         """
+        decoded = Packet(dict=self.dict)
+        decoded._DecodePacket(packet)
 
+        self.code = decoded.code
+        self.id = decoded.id
+        self.authenticator = decoded.authenticator
+        self.raw_packet = decoded.raw_packet
+        self.message_authenticator = decoded.message_authenticator
+
+        self.clear()
+        for key in decoded:
+            value = OrderedDict.__getitem__(decoded, key)
+            OrderedDict.__setitem__(self, key, value)
+
+    def _DecodePacket(self, packet):
+        """Parse a raw packet into this packet object.
+
+        This is the parsing half of :meth:`DecodePacket`; it runs on an
+        isolated accumulator so a parse failure cannot partially replace a
+        packet object that is reused for the next received packet.
+
+        :param packet: raw packet
+        :type packet:  bytes
+        :raise PacketError: the packet cannot be decoded
+        """
         try:
             (self.code, self.id, length, self.authenticator) = \
                     struct.unpack('!BBH16s', packet[0:20])
