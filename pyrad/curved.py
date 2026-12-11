@@ -54,7 +54,7 @@ class RADIUS(host.Host, protocol.DatagramProtocol):
     """
 
     def __init__(self, hosts=None, dict=None, enforce_ma=False,
-                 enable_pkt_verify=True):
+                 enable_pkt_verify=True, strict_vsa=False):
         """
         :param hosts: hosts allowed to send packets, mapping their IP
             address to a :class:`pyrad.server.RemoteHost` or to the secret.
@@ -72,10 +72,15 @@ class RADIUS(host.Host, protocol.DatagramProtocol):
         :param enable_pkt_verify: drop Accounting-Requests with an invalid
             Request Authenticator
         :type  enable_pkt_verify: bool
+        :param strict_vsa: decode Vendor-Specific Attributes of vendors
+            known to the dictionary strictly; a corrupt sub-attribute
+            raises :class:`pyrad.packet.VsaDecodeError` and the packet is
+            dropped and logged. Unknown vendors keep their raw payload
+        :type  strict_vsa: bool
         """
         if dict is None:
             dict = dictionary.Dictionary()
-        host.Host.__init__(self, dict=dict)
+        host.Host.__init__(self, dict=dict, strict_vsa=strict_vsa)
         if hosts is None:
             hosts = {}
         self.hosts = hosts

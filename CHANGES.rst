@@ -4,6 +4,18 @@ Changelog
 Unreleased
 ----------
 
+* Added an optional strict VSA decoding mode: pass ``strict_vsa=True``
+  to ``pyrad.packet.Packet`` (and the ``Create*Packet`` methods of
+  ``pyrad.client.Client``, ``pyrad.server.Server``, ``ClientAsync``,
+  ``ServerAsync`` and the Twisted integration) or to
+  ``Packet.DecodePacket``. In this mode a corrupt sub-attribute of a
+  vendor registered in the dictionary raises ``pyrad.packet.VsaDecodeError``
+  (a ``PacketError`` subclass) with the vendor ID and the offset of the
+  problem in the packet, and the failed VSA is not added half-decoded.
+  Vendors unknown to the dictionary and vendors with an unsupported
+  attribute format keep their raw payload, and valid multi-sub-attribute
+  VSAs decode to the same keys, order and values as in the default
+  transparent mode, which is unchanged.
 * pyrad no longer depends on netaddr; it was only used by the tests and
   is now in the ``test`` dependency group. ipv6prefix values given as
   ``netaddr.IPNetwork`` are still accepted. Code that imports netaddr

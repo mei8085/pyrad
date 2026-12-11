@@ -139,7 +139,7 @@ class Server(host.Host):
 
     def __init__(self, addresses=[], authport=1812, acctport=1813, coaport=3799,
                  hosts=None, dict=None, auth_enabled=True, acct_enabled=True, coa_enabled=False,
-                 enforce_ma=False, enable_pkt_verify=True):
+                 enforce_ma=False, enable_pkt_verify=True, strict_vsa=False):
         """
         :param addresses: IP addresses or host names to listen on. The
             constructor binds them with :meth:`~pyrad.server.Server.BindToAddress`. Without
@@ -172,8 +172,15 @@ class Server(host.Host):
         :param enable_pkt_verify: drop Accounting, CoA and Disconnect requests
             with an invalid Request Authenticator
         :type  enable_pkt_verify: bool
+        :param strict_vsa: decode Vendor-Specific Attributes of vendors
+            known to the dictionary strictly; a corrupt sub-attribute
+            raises :class:`pyrad.packet.VsaDecodeError` and the packet is
+            dropped and logged like other broken packets. Unknown and
+            unsupported vendors keep their transparent raw payload
+        :type  strict_vsa: bool
         """
-        host.Host.__init__(self, authport, acctport, coaport, dict)
+        host.Host.__init__(self, authport, acctport, coaport, dict,
+                            strict_vsa)
         if hosts is None:
             self.hosts = {}
         else:

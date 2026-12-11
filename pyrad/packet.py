@@ -43,6 +43,39 @@ class PacketError(Exception):
     an invalid length."""
 
 
+class VsaDecodeError(PacketError):
+    """A Vendor-Specific Attribute (RFC 2865 section 5.26) of a vendor
+    known to the dictionary has a malformed sub-attribute structure while
+    decoding with strict VSA mode (``strict_vsa=True``).
+
+    The vendor ID and the position of the problem in the packet let the
+    caller distinguish a corrupted registered vendor from an unknown or
+    unsupported vendor, whose payload is kept as raw bytes in both modes.
+
+    :ivar vendor: the vendor ID read from the VSA header, or ``None`` if
+                  the VSA value is too short to contain the vendor ID
+    :type vendor: int or None
+    :ivar offset: zero-based offset of the start of the malformed
+                  sub-attribute header in the complete packet, counting
+                  the 20 octet RADIUS header
+    :type offset: int
+    :ivar vsa_offset: zero-based offset of the Vendor-Specific Attribute
+                      type/length header (attribute code 26) in the packet
+    :type vsa_offset: int
+    """
+
+    def __init__(self, message, vendor=None, offset=-1, vsa_offset=-1):
+        PacketError.__init__(self, message)
+        self.vendor = vendor
+        self.offset = offset
+        self.vsa_offset = vsa_offset
+
+
+# Shorter alias for the strict VSA parse error.
+VSAError = VsaDecodeError
+VsaParseError = VsaDecodeError
+
+
 class Packet(OrderedDict):
     """A RADIUS packet, with a dictionary interface to its attributes.
 
@@ -95,7 +128,7 @@ class Packet(OrderedDict):
     """
 
     def __init__(self, code=0, id=None, secret=b'', authenticator=None,
-                 **attributes):
+                 strict_vsa=False, strict=None, **attributes):
         """
         :param code:   packet type code
         :type code:    int
@@ -107,6 +140,18 @@ class Packet(OrderedDict):
         :type secret:  bytes
         :param authenticator: Request or Response Authenticator
         :type authenticator:  bytes
+        :param strict_vsa: decode Vendor-Specific Attributes of vendors
+                           known to the dictionary strictly: a corrupt
+                           sub-attribute raises :class:`VsaDecodeError`
+                           with the vendor ID and the position in the
+                           packet instead of keeping the whole VSA as
+                           raw attribute 26. Unknown and unsupported
+                           vendors are still kept raw. Defaults to
+                           ``False`` (transparent, backwards compatible
+                           decoding)
+        :type strict_vsa: bool
+        :param strict: alias for ``strict_vsa``
+        :type strict: bool
         :param dict:   RADIUS dictionary; without one only integer keys
                        (attribute codes) work
         :type dict:    pyrad.dictionary.Dictionary
@@ -137,6 +182,9 @@ class Packet(OrderedDict):
         self._request_code = None              # code of the request in reply packets
         self.message_authenticator = None
         self.raw_packet = None
+        if strict is not None:
+            strict_vsa = strict
+        self.strict_vsa = bool(strict_vsa)
 
         # keep a dictionary defined by a subclass
         self.dict = attributes.get('dict', getattr(self, 'dict', None))
@@ -327,6 +375,7 @@ class Packet(OrderedDict):
         :return: the reply
         :rtype: pyrad.packet.Packet
         """
+        attributes.setdefault('strict_vsa', self.strict_vsa)
         return self._PrepareReply(
             Packet(id=self.id, secret=self.secret,
                    authenticator=self.authenticator, dict=self.dict,
@@ -812,7 +861,115 @@ class Packet(OrderedDict):
         attr = self.dict.attributes.get(self._DecodeKey(code))
         return (attr is not None and attr.type == 'tlv')
 
-    def DecodePacket(self, packet):
+    def _VsaStrictApplies(self, data):
+        """Return whether strict VSA decoding handles a VSA value.
+
+        Strict mode only applies to Vendor-Specific Attributes whose
+        vendor ID is registered in the dictionary with the RFC 2865
+        ``format=1,1`` encoding pyrad understands. Unknown vendors,
+        vendors with another attribute format and packets without a
+        dictionary keep the transparent raw decoding.
+        """
+        if not getattr(self, 'strict_vsa', False):
+            return False
+        if getattr(self, 'dict', None) is None or len(data) < 4:
+            return False
+        vendor = struct.unpack('!L', data[:4])[0]
+        if not self.dict.vendors.HasBackward(vendor):
+            return False
+        vendor_name = self.dict.vendors.GetBackward(vendor)
+        if vendor_name in getattr(self.dict, '_unsupported_vendors', ()):
+            return False
+        return True
+
+    def _VsaDecodeError(self, message, vendor, header_offset, vsa_offset):
+        return VsaDecodeError(message, vendor=vendor,
+                               offset=header_offset,
+                               vsa_offset=vsa_offset)
+
+    def _PktParseStrictTlv(self, data, vendor, value_offset, vsa_offset):
+        """Parse the sub-attributes of a TLV value inside a strict VSA.
+
+        The result is a staged ``{sub_code: [raw values]}`` mapping;
+        nothing is added to the packet until the whole VSA parsed.
+
+        :param value_offset: absolute packet offset of ``data[0]``
+        :raise VsaDecodeError: a TLV sub-attribute length is invalid
+        """
+        tlv = {}
+        loc = 0
+        while loc < len(data):
+            header_offset = value_offset + loc
+            if len(data) - loc < 2:
+                raise self._VsaDecodeError(
+                    'Truncated TLV sub-attribute of vendor %d at packet '
+                    'offset %d: sub-attribute header is incomplete'
+                    % (vendor, header_offset),
+                    vendor, header_offset, vsa_offset)
+            (atype, length) = struct.unpack('!BB', data[loc:loc + 2])
+            if length < 2 or loc + length > len(data):
+                raise self._VsaDecodeError(
+                    'Invalid TLV sub-attribute length %d (type %d) of '
+                    'vendor %d at packet offset %d'
+                    % (length, atype, vendor, header_offset),
+                    vendor, header_offset, vsa_offset)
+            tlv.setdefault(atype, []).append(data[loc + 2:loc + length])
+            loc += length
+        return tlv
+
+    def _PktDecodeVendorAttributeStrict(self, data, value_offset,
+                                        vsa_offset):
+        """Decode one RFC 2865 Vendor-Specific Attribute in strict mode.
+
+        Every sub-attribute, including nested vendor TLVs, is parsed and
+        staged before anything is committed to the packet, so a corrupt
+        sub-attribute never leaves a partially decoded vendor attribute.
+
+        :param data: the VSA value: four octets vendor ID followed by
+                     the vendor sub-attributes
+        :param value_offset: absolute packet offset of ``data[0]`` (the
+                             first vendor ID octet)
+        :param vsa_offset: absolute packet offset of the attribute 26
+                           type/length header
+        :return: ``(entries, tlvs)`` with ``entries`` a list of
+                 ``((vendor, sub_code), raw_value)`` and ``tlvs`` a list
+                 of ``((vendor, tlv_code), staged_tlv)``
+        :raise VsaDecodeError: a sub-attribute or nested TLV length is
+                               invalid
+        """
+        vendor = struct.unpack('!L', data[:4])[0]
+        entries = []
+        tlvs = []
+        loc = 4
+        while loc < len(data):
+            header_offset = value_offset + loc
+            if len(data) - loc < 2:
+                raise self._VsaDecodeError(
+                    'Truncated Vendor-Specific Attribute of vendor %d at '
+                    'packet offset %d: sub-attribute header is incomplete'
+                    % (vendor, header_offset),
+                    vendor, header_offset, vsa_offset)
+            (atype, length) = struct.unpack('!BB', data[loc:loc + 2])
+            if length < 2 or loc + length > len(data):
+                raise self._VsaDecodeError(
+                    'Invalid vendor sub-attribute length %d for vendor %d '
+                    'sub-attribute %d at packet offset %d'
+                    % (length, vendor, atype, header_offset),
+                    vendor, header_offset, vsa_offset)
+            value = data[loc + 2:loc + length]
+            key = (vendor, atype)
+            if self._PktIsTlvAttribute(key):
+                # stage the nested TLV; it is merged into the packet only
+                # after the complete VSA has parsed successfully
+                tlv = self._PktParseStrictTlv(
+                    value, vendor, value_offset + loc + 2, vsa_offset)
+                tlvs.append((key, tlv))
+            else:
+                entries.append((key, value))
+            loc += length
+        return entries, tlvs
+
+    def DecodePacket(self, packet, strict_vsa=None, strict=None):
         """Decode a packet as received from the network.
 
         The code, id, authenticator and attributes of this packet are
@@ -820,8 +977,22 @@ class Packet(OrderedDict):
 
         :param packet: raw packet
         :type packet:  bytes
+        :param strict_vsa: decode registered vendor VSAs strictly, see
+                           :class:`VsaDecodeError`; defaults to the
+                           ``strict_vsa`` setting of this packet, which
+                           defaults to ``False``
+        :type strict_vsa: bool
+        :param strict: alias for ``strict_vsa``
+        :type strict: bool
         :raise PacketError: the packet cannot be decoded
+        :raise VsaDecodeError: a registered vendor VSA has corrupt
+                               sub-attributes when strict VSA mode is on
         """
+        if strict is not None:
+            strict_vsa = strict
+        if strict_vsa is None:
+            strict_vsa = getattr(self, 'strict_vsa', False)
+        self.strict_vsa = bool(strict_vsa)
 
         try:
             (self.code, self.id, length, self.authenticator) = \
@@ -842,6 +1013,8 @@ class Packet(OrderedDict):
         self.clear()
 
         packet = packet[20:]
+        # offset of the current attribute type octet in self.raw_packet
+        attr_offset = 20
         while packet:
             try:
                 (key, attrlen) = struct.unpack('!BB', packet[0:2])
@@ -853,8 +1026,24 @@ class Packet(OrderedDict):
 
             value = packet[2:attrlen]
             if key == 26:
-                for (key, value) in self._PktDecodeVendorAttribute(value):
-                    self.setdefault(key, []).append(value)
+                if self._VsaStrictApplies(value):
+                    # Parse the complete VSA into staged results first and
+                    # commit only after success, so a corrupt sub-attribute
+                    # does not leave half of the vendor attribute behind.
+                    entries, tlvs = self._PktDecodeVendorAttributeStrict(
+                        value, attr_offset + 2, attr_offset)
+                    # Keep the commit order of the transparent decoder:
+                    # TLV mappings are created while the sub-attributes
+                    # are walked, plain entries are appended afterwards.
+                    for (tlv_key, staged_tlv) in tlvs:
+                        tlv = self.setdefault(tlv_key, {})
+                        for (sub_code, sub_values) in staged_tlv.items():
+                            tlv.setdefault(sub_code, []).extend(sub_values)
+                    for (vsa_key, vsa_value) in entries:
+                        self.setdefault(vsa_key, []).append(vsa_value)
+                else:
+                    for (key, value) in self._PktDecodeVendorAttribute(value):
+                        self.setdefault(key, []).append(value)
             elif key == 80:
                 # POST: Message Authenticator AVP is present.
                 self.message_authenticator = True
@@ -865,6 +1054,7 @@ class Packet(OrderedDict):
                 self.setdefault(key, []).append(value)
 
             packet = packet[attrlen:]
+            attr_offset += attrlen
 
     def _salt_vector(self):
         """Return the authenticator used for salt encryption."""
@@ -1012,6 +1202,7 @@ class AuthPacket(Packet):
         :return: the reply
         :rtype: pyrad.packet.AuthPacket
         """
+        attributes.setdefault('strict_vsa', self.strict_vsa)
         reply = AuthPacket(AccessAccept, self.id,
                            self.secret, self.authenticator, dict=self.dict,
                            auth_type=self.auth_type, **attributes)
@@ -1252,6 +1443,7 @@ class AcctPacket(Packet):
         :return: the reply
         :rtype: pyrad.packet.AcctPacket
         """
+        attributes.setdefault('strict_vsa', self.strict_vsa)
         reply = AcctPacket(AccountingResponse, self.id,
                            self.secret, self.authenticator, dict=self.dict,
                            **attributes)
@@ -1382,6 +1574,7 @@ class CoAPacket(Packet):
         # RFC 5176 section 3: a Disconnect-Request is answered with a
         # Disconnect-ACK or -NAK
         code = DisconnectACK if self.code == DisconnectRequest else CoAACK
+        attributes.setdefault('strict_vsa', self.strict_vsa)
         return self._PrepareReply(
             CoAPacket(code, self.id,
                       self.secret, self.authenticator, dict=self.dict,

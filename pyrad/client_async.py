@@ -155,7 +155,9 @@ class DatagramProtocolClient(asyncio.Protocol):
     # noinspection PyUnusedLocal
     def datagram_received(self, data, addr):
         try:
-            reply = Packet(packet=data, dict=self.client.dict)
+            strict_vsa = getattr(self.client, 'strict_vsa', False)
+            reply = Packet(packet=data, dict=self.client.dict,
+                          strict_vsa=strict_vsa)
 
             if reply.code and reply.id in self.pending_requests:
                 req = self.pending_requests[reply.id]
@@ -240,7 +242,7 @@ class ClientAsync:
     def __init__(self, server, auth_port=1812, acct_port=1813,
                  coa_port=3799, secret=b'', dict=None,
                  loop=None, retries=3, timeout=30,
-                 logger_name='pyrad', enforce_ma=False):
+                 logger_name='pyrad', enforce_ma=False, strict_vsa=False):
 
         """
         :param    server: hostname or IP address of the RADIUS server
@@ -270,6 +272,12 @@ class ClientAsync:
                            Message-Authenticator in a reply is always
                            verified)
         :type  enforce_ma: bool
+        :param strict_vsa: decode Vendor-Specific Attributes of vendors
+                           known to the dictionary strictly in replies;
+                           a corrupt sub-attribute raises
+                           :class:`pyrad.packet.VsaDecodeError` and the
+                           reply is ignored like other invalid replies
+        :type  strict_vsa: bool
         """
         # resolved when used, asyncio.get_event_loop() fails outside of a
         # running loop since Python 3.14
@@ -291,6 +299,7 @@ class ClientAsync:
         self.protocol_coa = None
         self.coa_port = coa_port
         self.enforce_ma = enforce_ma
+        self.strict_vsa = strict_vsa
 
     @property
     def loop(self):
@@ -456,6 +465,7 @@ class ClientAsync:
             # a decoded packet has a Message-Authenticator if it contains one
             args.setdefault('message_authenticator', True)
 
+        args.setdefault('strict_vsa', self.strict_vsa)
         return AuthPacket(dict=self.dict,
                           id=self.protocol_auth.create_id(),
                           secret=self.secret, **args)
@@ -482,6 +492,7 @@ class ClientAsync:
         if not self.protocol_acct:
             raise Exception('Transport not initialized')
 
+        args.setdefault('strict_vsa', self.strict_vsa)
         return AcctPacket(id=self.protocol_acct.create_id(),
                           dict=self.dict,
                           secret=self.secret, **args)
@@ -508,6 +519,7 @@ class ClientAsync:
         if not self.protocol_coa:
             raise Exception('Transport not initialized')
 
+        args.setdefault('strict_vsa', self.strict_vsa)
         return CoAPacket(id=self.protocol_coa.create_id(),
                          dict=self.dict,
                          secret=self.secret, **args)
@@ -532,6 +544,7 @@ class ClientAsync:
         if id is None:
             raise Exception('Missing mandatory packet id')
 
+        args.setdefault('strict_vsa', self.strict_vsa)
         return Packet(id=id, dict=self.dict,
                       secret=self.secret, **args)
 

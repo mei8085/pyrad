@@ -17,6 +17,9 @@ class Host:
 
     :ivar     dict: RADIUS dictionary
     :type     dict: pyrad.dictionary.Dictionary
+    :ivar strict_vsa: whether packets created by this host decode
+                      registered vendor VSAs strictly
+    :type strict_vsa: bool
     :ivar authport: the port a server listens on for authentication
                     packets, or the port of the server a client sends
                     them to
@@ -29,7 +32,8 @@ class Host:
                     them to
     :type  coaport: int
     """
-    def __init__(self, authport=1812, acctport=1813, coaport=3799, dict=None):
+    def __init__(self, authport=1812, acctport=1813, coaport=3799, dict=None,
+                 strict_vsa=False):
         """
         :param authport: authentication port, see ``authport``
         :type  authport: int
@@ -39,8 +43,17 @@ class Host:
         :type   coaport: int
         :param     dict: RADIUS dictionary
         :type      dict: pyrad.dictionary.Dictionary
+        :param strict_vsa: pass ``strict_vsa=True`` to the packets created
+            by this host, so received Vendor-Specific Attributes of
+            vendors known to the dictionary are decoded strictly; a
+            corrupt sub-attribute raises
+            :class:`pyrad.packet.VsaDecodeError`. A per-packet
+            ``strict_vsa=`` keyword overrides this. Defaults to
+            ``False`` (transparent decoding)
+        :type  strict_vsa: bool
         """
         self.dict = dict
+        self.strict_vsa = strict_vsa
         self.authport = authport
         self.acctport = acctport
         self.coaport = coaport
@@ -56,6 +69,7 @@ class Host:
         :return: a new packet
         :rtype:  pyrad.packet.Packet
         """
+        args.setdefault('strict_vsa', self.strict_vsa)
         return packet.Packet(dict=self.dict, **args)
 
     def CreateAuthPacket(self, **args):
@@ -71,6 +85,7 @@ class Host:
         :return: a new packet
         :rtype:  pyrad.packet.AuthPacket
         """
+        args.setdefault('strict_vsa', self.strict_vsa)
         return packet.AuthPacket(dict=self.dict, **args)
 
     def CreateAcctPacket(self, **args):
@@ -85,6 +100,7 @@ class Host:
         :return: a new packet
         :rtype:  pyrad.packet.AcctPacket
         """
+        args.setdefault('strict_vsa', self.strict_vsa)
         return packet.AcctPacket(dict=self.dict, **args)
 
     def CreateCoAPacket(self, **args):
@@ -100,6 +116,7 @@ class Host:
         :return: a new packet
         :rtype:  pyrad.packet.CoAPacket
         """
+        args.setdefault('strict_vsa', self.strict_vsa)
         return packet.CoAPacket(dict=self.dict, **args)
 
     def SendPacket(self, fd, pkt):

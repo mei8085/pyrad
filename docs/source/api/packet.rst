@@ -18,6 +18,9 @@
   .. autoclass:: PacketError
     :members:
 
+  .. autoclass:: VsaDecodeError
+    :members:
+
 
 Constants
 ---------

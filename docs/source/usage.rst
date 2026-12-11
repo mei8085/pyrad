@@ -94,6 +94,48 @@ order of attributes when it encodes and decodes a packet.
 * ``Packet.items()`` and ``values()`` are the underlying raw codes and
   values. Use ``keys()`` and ``pkt[name]`` for the decoded values.
 
+Strict VSA decoding
+-------------------
+
+Vendor-Specific Attributes (attribute 26, RFC 2865 section 5.26) carry
+a four octet vendor ID followed by vendor sub-attributes. By default
+pyrad decodes them transparently and keeps the whole VSA value as the
+raw attribute ``26`` when the sub-attribute lengths are invalid or the
+packet is too short for the RFC form, so a corrupt VSA of a vendor the
+dictionary knows looks the same as payload of an unknown vendor.
+
+Pass ``strict_vsa=True`` to decode VSAs of vendors registered in the
+dictionary strictly (the ``format=1,1`` form pyrad supports):
+
+.. code-block:: python
+
+    pkt = Packet(dict=dictionary, packet=raw_data, strict_vsa=True)
+
+or decode an existing packet with ``pkt.DecodePacket(raw_data,
+strict_vsa=True)``, or set ``strict_vsa=True`` on a
+:class:`~pyrad.client.Client`, :class:`~pyrad.server.Server`,
+``ClientAsync``, ``ServerAsync`` or the Twisted
+:class:`~pyrad.curved.RADIUS` integration so packets received on the
+socket are decoded that way; a per-packet ``strict_vsa=`` keyword to
+``Create*Packet`` overrides the host setting.
+
+When a registered vendor's sub-attribute framing is corrupt, decoding
+raises :class:`~pyrad.packet.VsaDecodeError`, a
+:class:`~pyrad.packet.PacketError` subclass whose ``vendor`` attribute is
+the vendor ID and whose ``offset`` is the zero-based position of the bad
+sub-attribute header in the complete packet (``vsa_offset`` is the
+position of the attribute 26 header). The failed VSA is staged and
+committed only after it parses completely, so the packet never contains
+the partially decoded vendor attribute. Servers log and drop such
+packets like other broken packets; clients treat the reply as invalid
+and retry.
+
+Unknown vendors, vendors declared with another attribute format and
+packets without a dictionary are still kept as raw bytes exactly as in
+the default mode, and valid VSAs with several sub-attributes produce
+the same keys, order and values in both modes. The default
+``strict_vsa=False`` behaviour is unchanged.
+
 Tagged attributes
 -----------------
 

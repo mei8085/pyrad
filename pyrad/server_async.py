@@ -87,6 +87,7 @@ class DatagramProtocolServer(asyncio.Protocol):
         self.logger.debug('[%s:%d] Received %d bytes from %s', self.ip, self.port, len(data), addr)
 
         receive_date = datetime.now(timezone.utc)
+        strict_vsa = getattr(self.server, 'strict_vsa', False)
 
         remote_host = _LookupHost(self.hosts, addr[0])
         if remote_host is None and '0.0.0.0' in self.hosts:
@@ -97,7 +98,8 @@ class DatagramProtocolServer(asyncio.Protocol):
 
         try:
             self.logger.debug('[%s:%d] Received from %s packet: %s', self.ip, self.port, addr, data.hex())
-            req = Packet(packet=data, dict=self.server.dict)
+            req = Packet(packet=data, dict=self.server.dict,
+                         strict_vsa=strict_vsa)
         except Exception as exc:
             self.logger.error('[%s:%d] Error on decode packet: %s', self.ip, self.port, exc)
             return
@@ -111,7 +113,8 @@ class DatagramProtocolServer(asyncio.Protocol):
                     raise ServerPacketError('Received non-auth packet on auth port')
                 req = AuthPacket(secret=remote_host.secret,
                                  dict=self.server.dict,
-                                 packet=data)
+                                 packet=data,
+                                 strict_vsa=strict_vsa)
                 CheckMessageAuthenticator(req, self.server.enforce_ma)
 
             elif self.server_type == ServerType.Coa:
@@ -119,7 +122,8 @@ class DatagramProtocolServer(asyncio.Protocol):
                     raise ServerPacketError('Received non-coa packet on coa port')
                 req = CoAPacket(secret=remote_host.secret,
                                 dict=self.server.dict,
-                                packet=data)
+                                packet=data,
+                                strict_vsa=strict_vsa)
                 if self.server.enable_pkt_verify:
                     if not req.VerifyCoARequest():
                         raise PacketError('Packet verification failed')
@@ -130,7 +134,8 @@ class DatagramProtocolServer(asyncio.Protocol):
                     raise ServerPacketError('Received non-acct packet on acct port')
                 req = AcctPacket(secret=remote_host.secret,
                                  dict=self.server.dict,
-                                 packet=data)
+                                 packet=data,
+                                 strict_vsa=strict_vsa)
                 if self.server.enable_pkt_verify:
                     if not req.VerifyAcctRequest():
                         raise PacketError('Packet verification failed')
@@ -185,7 +190,7 @@ class ServerAsync(metaclass=ABCMeta):
                  coa_port=3799, hosts=None, dictionary=None,
                  loop=None, logger_name='pyrad',
                  enable_pkt_verify=True,
-                 debug=False, enforce_ma=False):
+                 debug=False, enforce_ma=False, strict_vsa=False):
         """
         :param auth_port: port to listen on for authentication packets
         :type  auth_port: int
@@ -215,6 +220,11 @@ class ServerAsync(metaclass=ABCMeta):
         :param enforce_ma: drop Access-Requests without a Message-Authenticator
             (an invalid Message-Authenticator is always dropped)
         :type  enforce_ma: bool
+        :param strict_vsa: decode Vendor-Specific Attributes of vendors
+            known to the dictionary strictly; a corrupt sub-attribute
+            raises :class:`pyrad.packet.VsaDecodeError` and the packet is
+            dropped and logged. Unknown vendors keep their raw payload
+        :type  strict_vsa: bool
         """
 
         # resolved when used, asyncio.get_event_loop() fails outside of a
@@ -241,6 +251,7 @@ class ServerAsync(metaclass=ABCMeta):
 
         self.debug = debug
         self.enforce_ma = enforce_ma
+        self.strict_vsa = strict_vsa
 
     def __request_handler__(self, protocol, req, addr):
 

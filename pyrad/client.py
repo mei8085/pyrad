@@ -119,9 +119,12 @@ class Client(host.Host):
     :ivar enforce_ma: require a Message-Authenticator in replies to
                       Access-Request and Status-Server packets
     :type enforce_ma: bool
+    :ivar strict_vsa: decode registered vendor VSAs strictly in replies
+    :type strict_vsa: bool
     """
     def __init__(self, server, authport=1812, acctport=1813,
-                 coaport=3799, secret=b'', dict=None, retries=3, timeout=5, enforce_ma=False):
+                 coaport=3799, secret=b'', dict=None, retries=3, timeout=5,
+                 enforce_ma=False, strict_vsa=False):
         """
         :param   server: hostname or IP address of the RADIUS server
         :type    server: str
@@ -145,8 +148,15 @@ class Client(host.Host):
                            Message-Authenticator in a reply is always
                            verified)
         :type  enforce_ma: bool
+        :param strict_vsa: decode Vendor-Specific Attributes of vendors
+                           known to the dictionary strictly when replies
+                           are decoded; a corrupt sub-attribute raises
+                           :class:`pyrad.packet.VsaDecodeError` (and the
+                           reply is treated like other invalid replies)
+        :type  strict_vsa: bool
         """
-        host.Host.__init__(self, authport, acctport, coaport, dict)
+        host.Host.__init__(self, authport, acctport, coaport, dict,
+                            strict_vsa)
 
         self.server = server
         self.secret = secret
